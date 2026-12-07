@@ -37,8 +37,12 @@ class GoveeApp extends utils.Adapter {
     this.json2iob = new Json2iob(this);
     this.requestClient = axios.create();
     this.reconnectTimeout = null;
+    this.loginRetryTimeout = null;
     this.randomClientId = Math.random().toString(16).slice(2, 19);
     this.clientId = "d39f7b0732a24e58acf771103ebefc04";
+    // Login nicht 2 Minuten auf 504 warten – früher abbrechen und erneut versuchen
+    this.loginHttpTimeoutMs = 25000;
+    this.loginMaxAttempts = 6;
   }
 
   /**
@@ -59,20 +63,7 @@ class GoveeApp extends utils.Adapter {
     this.subscribeStates("*");
 
     this.log.info("Login to Govee App");
-    await this.login();
-    if (this.session.token) {
-      await this.getDeviceList();
-      this.log.info("Connect to MQTT");
-      await this.connectMqtt();
-      await this.updateDevices();
-      this.updateInterval = this.setInterval(
-        async () => {
-          await this.updateDevices();
-          await this.updateViaDeviceList();
-        },
-        5 * 60 * 1000,
-      );
-    }
+    await this.loginAndConnect();
     this.refreshTokenInterval = this.setInterval(
       () => {
         this.refreshToken();
@@ -80,6 +71,100 @@ class GoveeApp extends utils.Adapter {
       24 * 60 * 60 * 1000,
     );
   }
+
+  /** Gemeinsame Header wie die Govee-App – sonst lehnt die API oft ab. */
+  goveeHeaders(extra) {
+    const headers = {
+      "content-type": "application/json",
+      accept: "*/*",
+      timestamp: Date.now() + ".081500",
+      envid: "0",
+      clientid: this.clientId,
+      appversion: "7.3.30",
+      "accept-language": "de",
+      clienttype: "1",
+      "user-agent": "GoveeHome/7.3.30 (com.ihoment.GoVeeSensor; build:3; iOS 26.3.1) Alamofire/5.11.1",
+      timezone: "Europe/Berlin",
+      country: "DE",
+      iotversion: "0",
+    };
+    if (extra) {
+      Object.assign(headers, extra);
+    }
+    return headers;
+  }
+
+  /** 502/503/504 und Netzfehler: gleich nochmal versuchen, nicht aufgeben. */
+  isTransientLoginError(error) {
+    const status = error && error.response && error.response.status;
+    if (status === 502 || status === 503 || status === 504 || status === 429) {
+      return true;
+    }
+    const code = error && error.code;
+    return (
+      code === "ECONNABORTED" ||
+      code === "ETIMEDOUT" ||
+      code === "ECONNRESET" ||
+      code === "ENOTFOUND" ||
+      code === "EAI_AGAIN"
+    );
+  }
+
+  decodeJwtPayload(token) {
+    try {
+      const payload = String(token).split(".")[1];
+      if (!payload) {
+        return null;
+      }
+      const json = Buffer.from(payload.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+      return JSON.parse(json);
+    } catch {
+      return null;
+    }
+  }
+
+  async loginAndConnect() {
+    await this.login();
+    if (this.session.token && this.iot && this.iot.endpoint) {
+      await this.getDeviceList();
+      if (this.session.accountId && this.session.topic) {
+        this.log.info("Connect to MQTT");
+        await this.connectMqtt();
+      } else {
+        this.log.warn("MQTT übersprungen: accountId/topic fehlen (Community-Login). App2-Login wird später wiederholt.");
+      }
+      await this.updateDevices();
+      if (!this.updateInterval) {
+        this.updateInterval = this.setInterval(
+          async () => {
+            await this.updateDevices();
+            await this.updateViaDeviceList();
+          },
+          5 * 60 * 1000,
+        );
+      }
+      return;
+    }
+    this.scheduleLoginRetry();
+  }
+
+  scheduleLoginRetry() {
+    if (this.loginRetryTimeout) {
+      return;
+    }
+    const waitMs = 10 * 60 * 1000;
+    this.log.warn("Login unvollständig – erneuter Versuch in 10 Minuten (ohne Instanz-Neustart).");
+    this.loginRetryTimeout = this.setTimeout(async () => {
+      this.loginRetryTimeout = null;
+      try {
+        await this.loginAndConnect();
+      } catch (e) {
+        this.log.error("Login-Retry fehlgeschlagen: " + e);
+        this.scheduleLoginRetry();
+      }
+    }, waitMs);
+  }
+
   async login() {
     const data = {
       client: this.clientId,
@@ -89,113 +174,137 @@ class GoveeApp extends utils.Adapter {
     if (this.config.code) {
       data.code = this.config.code;
     }
-    await this.requestClient({
-      method: "post",
-      url: "https://app2.govee.com/account/rest/account/v2/login",
-      headers: {
-        "content-type": "application/json",
-        accept: "*/*",
-        timestamp: Date.now() + ".081500",
-        envid: "0",
-        clientid: this.clientId,
-        appversion: "7.3.30",
-        "accept-language": "de",
-        clienttype: "1",
-        "user-agent": "GoveeHome/7.3.30 (com.ihoment.GoVeeSensor; build:3; iOS 26.3.1) Alamofire/5.11.1",
-        timezone: "Europe/Berlin",
-        country: "DE",
-        iotversion: "0",
-      },
-      data: data,
-    })
-      .then((res) => {
+
+    let loggedIn = false;
+    for (let attempt = 1; attempt <= this.loginMaxAttempts; attempt++) {
+      try {
+        this.log.info("App2-Login Versuch " + attempt + "/" + this.loginMaxAttempts);
+        const res = await this.requestClient({
+          method: "post",
+          url: "https://app2.govee.com/account/rest/account/v2/login",
+          timeout: this.loginHttpTimeoutMs,
+          headers: this.goveeHeaders(),
+          data: data,
+        });
         this.log.debug(JSON.stringify(res.data));
-        if (res.data.client) {
-          this.log.info("Login successful");
+        if (res.data && res.data.client && res.data.client.token) {
+          this.log.info("Login successful (app2)");
           this.session = res.data.client;
           this.setState("info.connection", true, true);
-        } else if (res.data.status === 454) {
-          //2FA
+          loggedIn = true;
+          break;
+        }
+        if (res.data && res.data.status === 454) {
           this.log.warn("2FA required. Please enter the code in the instance settings");
-          this.requestClient({
-            method: "post",
-            maxBodyLength: Infinity,
-            url: "https://app2.govee.com/account/rest/account/v1/verification",
-            headers: {
-              "content-type": "application/json",
-              accept: "*/*",
-              timestamp: Date.now() + ".081500",
-              envid: "0",
-              clientid: this.clientId,
-              appversion: "7.3.30",
-              "accept-language": "de",
-              sysversion: "26.3.1",
-              clienttype: "1",
-              "user-agent": "GoveeHome/7.3.30 (com.ihoment.GoVeeSensor; build:3; iOS 26.3.1) Alamofire/5.11.1",
-              timezone: "Europe/Berlin",
-              country: "DE",
-              iotversion: "0",
-            },
-            data: {
-              type: 8,
-              email: this.config.username,
-            },
-          })
-            .then((res) => {
-              this.log.debug(JSON.stringify(res.data));
-            })
-            .catch((error) => {
-              this.log.error(error);
-              this.log.error("2FA failed");
-              error.response && this.log.error(JSON.stringify(error.response.data));
+          try {
+            const vRes = await this.requestClient({
+              method: "post",
+              maxBodyLength: Infinity,
+              url: "https://app2.govee.com/account/rest/account/v1/verification",
+              timeout: this.loginHttpTimeoutMs,
+              headers: this.goveeHeaders({ sysversion: "26.3.1" }),
+              data: {
+                type: 8,
+                email: this.config.username,
+              },
             });
-          return;
-        } else {
-          this.log.error("Login failed: " + JSON.stringify(res.data));
+            this.log.debug(JSON.stringify(vRes.data));
+          } catch (error) {
+            this.log.error(error);
+            this.log.error("2FA failed");
+            error.response && this.log.error(JSON.stringify(error.response.data));
+          }
           return;
         }
-      })
-      .catch((error) => {
+        this.log.error("Login failed: " + JSON.stringify(res.data));
+        break;
+      } catch (error) {
+        const status = error.response && error.response.status;
         this.log.error(error);
-        this.log.error("Login failed");
-        error.response && this.log.error(JSON.stringify(error.response.data));
-      });
+        this.log.error("Login failed" + (status ? " (HTTP " + status + ")" : ""));
+        if (error.response && error.response.data) {
+          this.log.error(typeof error.response.data === "string" ? error.response.data : JSON.stringify(error.response.data));
+        }
+        if (!this.isTransientLoginError(error) || attempt === this.loginMaxAttempts) {
+          break;
+        }
+        const waitMs = Math.min(90000, 20000 * attempt);
+        this.log.warn("Temporärer Login-Fehler – warte " + waitMs / 1000 + "s und versuche erneut");
+        await this.delay(waitMs);
+      }
+    }
 
-    await this.requestClient({
-      method: "get",
-      url: "https://app2.govee.com/app/v1/account/iot/key",
-      headers: {
-        "content-type": "application/json",
-        authorization: "Bearer " + this.session.token,
-        accept: "*/*",
-        timestamp: Date.now() + ".686035",
-        envid: "0",
-        clientid: this.clientId,
-        appversion: "7.3.30",
-        "accept-language": "de",
-        clienttype: "1",
-        "user-agent": "GoveeHome/7.3.30 (com.ihoment.GoVeeSensor; build:3; iOS 26.3.1) Alamofire/5.11.1",
-        timezone: "Europe/Berlin",
-        country: "DE",
-        iotversion: "0",
-      },
-    })
-      .then((res) => {
-        this.log.debug(JSON.stringify(res.data));
-        if (res.data.data) {
-          this.log.info("Received IoT key");
-          this.iot = res.data.data;
-          this.iot.pem = this.convertToPem(this.iot.p12, this.iot.p12Pass);
-        } else {
-          this.log.error("iot key failed: " + JSON.stringify(res.data));
-          return;
-        }
-      })
-      .catch((error) => {
-        this.log.error(error);
-        this.log.error("Login failed");
-        error.response && this.log.error(JSON.stringify(error.response.data));
+    if (!loggedIn) {
+      loggedIn = await this.loginCommunityFallback();
+    }
+
+    // IoT-Key nur mit gültigem Token – sonst kommt 401 "please login"
+    if (!this.session.token) {
+      this.log.error("Kein Login-Token – IoT-Key wird übersprungen");
+      return;
+    }
+
+    try {
+      const res = await this.requestClient({
+        method: "get",
+        url: "https://app2.govee.com/app/v1/account/iot/key",
+        timeout: this.loginHttpTimeoutMs,
+        headers: this.goveeHeaders({
+          authorization: "Bearer " + this.session.token,
+        }),
       });
+      this.log.debug(JSON.stringify(res.data));
+      if (res.data && res.data.data) {
+        this.log.info("Received IoT key");
+        this.iot = res.data.data;
+        this.iot.pem = this.convertToPem(this.iot.p12, this.iot.p12Pass);
+      } else {
+        this.log.error("iot key failed: " + JSON.stringify(res.data));
+      }
+    } catch (error) {
+      this.log.error(error);
+      this.log.error("IoT-Key fehlgeschlagen");
+      error.response && this.log.error(JSON.stringify(error.response.data));
+    }
+  }
+
+  /**
+   * community-api ist oft erreichbar, wenn app2 mit 504 hängt.
+   * Liefert ein Bearer-Token; MQTT braucht zusätzlich accountId/topic (JWT oder später app2).
+   */
+  async loginCommunityFallback() {
+    try {
+      this.log.info("Fallback: Login über community-api.govee.com");
+      const res = await this.requestClient({
+        method: "post",
+        url: "https://community-api.govee.com/os/v1/login",
+        timeout: this.loginHttpTimeoutMs,
+        headers: { "content-type": "application/json" },
+        data: {
+          email: this.config.username,
+          password: this.config.password,
+        },
+      });
+      this.log.debug(JSON.stringify(res.data));
+      const token = res.data && res.data.data && res.data.data.token;
+      if (!token) {
+        this.log.error("Community-Login ohne Token: " + JSON.stringify(res.data));
+        return false;
+      }
+      const jwt = this.decodeJwtPayload(token) || {};
+      this.session = this.session || {};
+      this.session.token = token;
+      this.session.accountId = this.session.accountId || jwt.accountId || jwt.account_id || jwt.account || res.data.data.id;
+      this.session.topic = this.session.topic || jwt.topic;
+      this.setState("info.connection", true, true);
+      this.log.info("Login successful (community-api)");
+      return true;
+    } catch (error) {
+      this.log.error(error);
+      this.log.error("Community-Login fehlgeschlagen");
+      error.response && this.log.error(JSON.stringify(error.response.data));
+      return false;
+    }
   }
 
   async updateViaDeviceList() {
@@ -719,6 +828,7 @@ class GoveeApp extends utils.Adapter {
       this.updateInterval && this.clearInterval(this.updateInterval);
       this.refreshTokenInterval && this.clearInterval(this.refreshTokenInterval);
       this.reconnectTimeout && clearTimeout(this.reconnectTimeout);
+      this.loginRetryTimeout && this.clearTimeout(this.loginRetryTimeout);
       this.mqttC && this.mqttC.end();
       //get adapter settings and set captcha to null
       if (this.config.code) {
