@@ -14,6 +14,10 @@
 
 ## govee adapter for ioBroker
 
+### **WORK IN PROGRESS**
+
+Retry app2 login on HTTP 504/timeout (instead of giving up after one failed attempt). Request IoT key only with a valid token. Optional community-api login fallback.
+
 Adapter for Govee via App
 
 Man kann snapshots und defaults auswählen und aktivieren.
