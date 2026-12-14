@@ -38,6 +38,13 @@ class GoveeApp extends utils.Adapter {
     this.requestClient = axios.create();
     this.reconnectTimeout = null;
     this.loginRetryTimeout = null;
+    // true während Unload, damit offline/error keinen neuen MQTT-Connect starten
+    this.mqttStopping = false;
+    // verhindert doppelte Reconnect-Timer (offline + error feuern oft zusammen)
+    this.mqttReconnectScheduled = false;
+    this.mqttConnectWatchdog = null;
+    // Issue #3: nach HTTP 429 Geräteliste eine Weile nicht erneut pollen
+    this.deviceListBackoffUntil = 0;
     this.randomClientId = Math.random().toString(16).slice(2, 19);
     this.clientId = "d39f7b0732a24e58acf771103ebefc04";
     // Login nicht 2 Minuten auf 504 warten – früher abbrechen und erneut versuchen
@@ -308,6 +315,10 @@ class GoveeApp extends utils.Adapter {
   }
 
   async updateViaDeviceList() {
+    if (Date.now() < this.deviceListBackoffUntil) {
+      this.log.debug("Geräteliste übersprungen (Backoff nach HTTP 429)");
+      return;
+    }
     await this.requestClient({
       method: "post",
       url: "https://app2.govee.com/device/rest/devices/v1/list",
@@ -341,6 +352,13 @@ class GoveeApp extends utils.Adapter {
         }
       })
       .catch((error) => {
+        const status = error.response && error.response.status;
+        if (status === 429) {
+          // 15 min Pause – sonst alle 5 min erneut error (Issue #3)
+          this.deviceListBackoffUntil = Date.now() + 15 * 60 * 1000;
+          this.log.warn("Geräteliste HTTP 429 – nächster Versuch in 15 min");
+          return;
+        }
         this.log.error(error);
         error.response && this.log.error(JSON.stringify(error.response.data));
       });
@@ -680,7 +698,53 @@ class GoveeApp extends utils.Adapter {
         error.response && this.log.error(JSON.stringify(error.response.data));
       });
   }
+  /** Account-Topic neu abonnieren – nach jedem Connect, sonst kommen keine Status-Nachrichten mehr. */
+  subscribeGoveeTopic() {
+    if (!this.mqttC || !this.session.topic) {
+      return;
+    }
+    this.log.debug("MQTT subscribe to " + this.session.topic);
+    this.mqttC.subscribe(this.session.topic, { qos: 1 });
+  }
+
+  clearMqttReconnectTimer() {
+    if (this.reconnectTimeout) {
+      this.clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    if (this.mqttConnectWatchdog) {
+      this.clearTimeout(this.mqttConnectWatchdog);
+      this.mqttConnectWatchdog = null;
+    }
+  }
+
+  /**
+   * Eigenes Reconnect statt SDK-internem Loop.
+   * Issue #18: SDK loggt "MQTT reconnect", feuert aber oft kein "connect" mehr → Subscribe fehlt, Send läuft ins Leere.
+   */
+  scheduleMqttReconnect(waitMs) {
+    if (this.mqttStopping || this.mqttReconnectScheduled) {
+      return;
+    }
+    this.mqttReconnectScheduled = true;
+    this.clearMqttReconnectTimer();
+    this.log.info("MQTT reconnect in " + waitMs / 1000 + " seconds");
+    this.reconnectTimeout = this.setTimeout(() => {
+      this.reconnectTimeout = null;
+      this.mqttReconnectScheduled = false;
+      this.connectMqtt().catch((e) => {
+        this.log.error("MQTT reconnect failed: " + e);
+        this.scheduleMqttReconnect(10000);
+      });
+    }, waitMs);
+  }
+
   async connectMqtt() {
+    if (this.mqttStopping) {
+      return;
+    }
+    // Solange wir den Client neu aufbauen, keine parallelen Reconnects aus close/error
+    this.mqttReconnectScheduled = true;
     try {
       let region = "us-east-1";
 
@@ -688,10 +752,22 @@ class GoveeApp extends utils.Adapter {
       if (split_mqtt.length === 3) {
         region = split_mqtt[2];
       }
+
+      this.clearMqttReconnectTimer();
+
       if (this.mqttC) {
-        this.mqttC.end();
+        try {
+          this.mqttC.removeAllListeners();
+          this.mqttC.end(true);
+        } catch (e) {
+          this.log.debug("MQTT end: " + e);
+        }
+        this.mqttC = undefined;
         await this.delay(2000);
       }
+
+      // Neue Client-ID: AWS IoT hängt sonst an der alten (offline) Session.
+      this.randomClientId = Math.random().toString(16).slice(2, 19);
 
       this.mqttC = awsIot.device({
         clientId: `AP/${this.session.accountId}/` + this.randomClientId,
@@ -701,24 +777,53 @@ class GoveeApp extends utils.Adapter {
         caPath: path.join(__dirname, "lib", "amazon.pem"),
         host: this.iot.endpoint,
         region: region,
+        // Ping alle 30 s, damit die Verbindung nicht still stirbt
+        keepalive: 30,
+        // Kein stiller SDK-Reconnect – wir bauen den Client neu (mit Subscribe)
+        reconnectPeriod: 0,
       });
 
+      // Falls "connect" ausbleibt (Issue #18), nicht mit mqttReconnectScheduled=true hängen bleiben
+      this.mqttConnectWatchdog = this.setTimeout(() => {
+        this.mqttConnectWatchdog = null;
+        if (this.mqttStopping || (this.mqttC && this.mqttC.connected)) {
+          return;
+        }
+        this.log.warn("MQTT connect timeout – retry");
+        this.mqttReconnectScheduled = false;
+        this.scheduleMqttReconnect(5000);
+      }, 20000);
+
       this.mqttC.on("offline", () => {
+        if (this.mqttStopping) {
+          return;
+        }
         this.log.debug("MQTT offline");
+        this.scheduleMqttReconnect(5000);
+      });
+
+      this.mqttC.on("close", () => {
+        if (this.mqttStopping) {
+          return;
+        }
+        this.log.debug("MQTT close");
+        this.scheduleMqttReconnect(5000);
       });
 
       this.mqttC.on("disconnect", (packet) => {
+        if (this.mqttStopping) {
+          return;
+        }
         this.log.debug("MQTT disconnect" + packet);
+        this.scheduleMqttReconnect(5000);
       });
 
       this.mqttC.on("connect", () => {
         this.log.debug("MQTT connected");
-        this.log.debug(" MQTT subscribe to " + this.session.topic);
-        this.mqttC.subscribe(this.session.topic, { qos: 1 });
-      });
-
-      this.mqttC.on("reconnect", () => {
-        this.log.debug("MQTT reconnect");
+        // error/offline können kurz vor connect feuern – Timer sonst reißt die neue Session nach 10 s ab
+        this.clearMqttReconnectTimer();
+        this.mqttReconnectScheduled = false;
+        this.subscribeGoveeTopic();
       });
 
       this.mqttC.on("message", async (topic, message) => {
@@ -747,18 +852,18 @@ class GoveeApp extends utils.Adapter {
       });
 
       this.mqttC.on("error", (error) => {
-        this.log.error("MQTT ERROR: " + error);
-        if (this.mqttC) {
-          this.reconnectTimeout && clearTimeout(this.reconnectTimeout);
-          this.reconnectTimeout = setTimeout(() => {
-            this.connectMqtt();
-          }, 10000);
-          this.log.info("Reconnect in 10 seconds");
+        if (this.mqttStopping) {
+          return;
         }
+        this.log.error("MQTT ERROR: " + error);
+        this.scheduleMqttReconnect(10000);
       });
     } catch (error) {
       this.log.error("MQTT ERROR: " + error);
       this.mqttC = undefined;
+      // Flag war „Verbindung läuft“ – sonst blockiert scheduleMqttReconnect den nächsten Versuch
+      this.mqttReconnectScheduled = false;
+      this.scheduleMqttReconnect(10000);
     }
   }
   async updateDevices() {
@@ -824,12 +929,21 @@ class GoveeApp extends utils.Adapter {
    */
   async onUnload(callback) {
     try {
+      this.mqttStopping = true;
       this.setState("info.connection", false, true);
       this.updateInterval && this.clearInterval(this.updateInterval);
       this.refreshTokenInterval && this.clearInterval(this.refreshTokenInterval);
-      this.reconnectTimeout && clearTimeout(this.reconnectTimeout);
+      this.clearMqttReconnectTimer();
       this.loginRetryTimeout && this.clearTimeout(this.loginRetryTimeout);
-      this.mqttC && this.mqttC.end();
+      if (this.mqttC) {
+        try {
+          this.mqttC.removeAllListeners();
+          this.mqttC.end(true);
+        } catch (e) {
+          this.log.debug("MQTT end on unload: " + e);
+        }
+        this.mqttC = undefined;
+      }
       //get adapter settings and set captcha to null
       if (this.config.code) {
         const adapterSettings = await this.getForeignObjectAsync("system.adapter." + this.namespace);
