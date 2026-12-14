@@ -18,6 +18,7 @@
 
 - Retry app2 login on HTTP 504/timeout; IoT key only with a token; community-api fallback.
 - Retry MQTT after offline (#18): new client + resubscribe, keepalive 30s. Login/`info.connection` unchanged.
+- HTTP 429 on device list (#3): warn once, skip polls for 15 minutes.
 
 Adapter for Govee via App
 

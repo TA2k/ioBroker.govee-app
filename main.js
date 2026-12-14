@@ -43,6 +43,8 @@ class GoveeApp extends utils.Adapter {
     // verhindert doppelte Reconnect-Timer (offline + error feuern oft zusammen)
     this.mqttReconnectScheduled = false;
     this.mqttConnectWatchdog = null;
+    // Issue #3: nach HTTP 429 Geräteliste eine Weile nicht erneut pollen
+    this.deviceListBackoffUntil = 0;
     this.randomClientId = Math.random().toString(16).slice(2, 19);
     this.clientId = "d39f7b0732a24e58acf771103ebefc04";
     // Login nicht 2 Minuten auf 504 warten – früher abbrechen und erneut versuchen
@@ -313,6 +315,10 @@ class GoveeApp extends utils.Adapter {
   }
 
   async updateViaDeviceList() {
+    if (Date.now() < this.deviceListBackoffUntil) {
+      this.log.debug("Geräteliste übersprungen (Backoff nach HTTP 429)");
+      return;
+    }
     await this.requestClient({
       method: "post",
       url: "https://app2.govee.com/device/rest/devices/v1/list",
@@ -346,6 +352,13 @@ class GoveeApp extends utils.Adapter {
         }
       })
       .catch((error) => {
+        const status = error.response && error.response.status;
+        if (status === 429) {
+          // 15 min Pause – sonst alle 5 min erneut error (Issue #3)
+          this.deviceListBackoffUntil = Date.now() + 15 * 60 * 1000;
+          this.log.warn("Geräteliste HTTP 429 – nächster Versuch in 15 min");
+          return;
+        }
         this.log.error(error);
         error.response && this.log.error(JSON.stringify(error.response.data));
       });
