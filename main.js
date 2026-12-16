@@ -348,7 +348,13 @@ class GoveeApp extends utils.Adapter {
           device.deviceExt.deviceSettings = JSON.parse(device.deviceExt.deviceSettings);
           device.deviceExt.extResources = JSON.parse(device.deviceExt.extResources);
           device.deviceExt.lastDeviceData = JSON.parse(device.deviceExt.lastDeviceData);
-          await this.json2iob.parse(id, device, { forceIndex: true });
+          // Startup creates remotes only in getDeviceList. A lamp added later only hits this 5 min poll.
+          if (!this.devices[id]) {
+            await this.registerDevice(device, true);
+          } else {
+            this.devices[id] = device;
+            await this.json2iob.parse(id, device, { forceIndex: true });
+          }
         }
       })
       .catch((error) => {
@@ -363,6 +369,86 @@ class GoveeApp extends utils.Adapter {
         error.response && this.log.error(JSON.stringify(error.response.data));
       });
   }
+  /**
+   * Create device/status/remote objects and remember the device for MQTT commands.
+   * Why: json2iob + MQTT write states; js-controller 8 warns if remote.* does not exist yet.
+   * @param {object} device parsed list entry (deviceExt JSON already parsed)
+   * @param {boolean} [announceNew] log when a device appears after startup (5 min poll)
+   */
+  async registerDevice(device, announceNew) {
+    const id = device.device;
+    const name = device.deviceName;
+    const isNew = !this.devices[id];
+    this.devices[id] = device;
+    if (isNew) {
+      this.deviceArray.push(device);
+      if (announceNew) {
+        this.log.info(`Neues Gerät: ${name || id}`);
+      }
+    }
+
+    await this.extendObject(id, {
+      type: "device",
+      common: {
+        name: name,
+      },
+      native: {},
+    });
+    await this.extendObject(`${id}.remote`, {
+      type: "channel",
+      common: {
+        name: "Remote Controls",
+      },
+      native: {},
+    });
+    await this.extendObject(`${id}.status`, {
+      type: "channel",
+      common: {
+        name: "Status",
+      },
+      native: {},
+    });
+
+    const remoteArray = [
+      { command: "Refresh", name: "True = Refresh" },
+      { command: "turn", type: "number", role: "switch", name: "0 = Off, 1 = On", def: 0 },
+      { command: "brightness", type: "number", role: "level.brightness", name: "Brightness", def: 0 },
+      { command: "r", type: "number", role: "level", name: "Color red", def: 0 },
+      { command: "g", type: "number", role: "level", name: "Color green", def: 0 },
+      { command: "b", type: "number", role: "level", name: "Color blue", def: 0 },
+      { command: "colorwc", type: "number", role: "level", name: "Color Temp", def: 0 },
+      {
+        command: "ptReal",
+        type: "string",
+        role: "text",
+        name: "Send Custom OnOff 3301000000000000000000000000000000000032",
+        def: "3301010000000000000000000000000000000033",
+      },
+      {
+        command: "multiSync",
+        type: "string",
+        role: "text",
+        name: "Send Custom Level see Readme",
+        def: "3a0501020000000000000000000000000000003c",
+      },
+    ];
+    for (const remote of remoteArray) {
+      await this.extendObject(`${id}.remote.${remote.command}`, {
+        type: "state",
+        common: {
+          name: remote.name || "",
+          type: remote.type || "boolean",
+          role: remote.role || "button",
+          def: remote.def != null ? remote.def : false,
+          write: true,
+          read: true,
+        },
+        native: {},
+      });
+    }
+    await this.json2iob.parse(id, device, { forceIndex: true, channelName: name });
+  }
+
   async getDeviceList() {
     //GET https://app2.govee.com/bff-app/v1/data-square/devices
     await this.requestClient({
@@ -395,73 +481,10 @@ class GoveeApp extends utils.Adapter {
               this.log.warn(`Device without id found: ${JSON.stringify(device)}`);
               continue;
             }
-            this.devices[id] = device;
-            this.deviceArray.push(device);
-            const name = device.deviceName;
             device.deviceExt.deviceSettings = JSON.parse(device.deviceExt.deviceSettings);
             device.deviceExt.extResources = JSON.parse(device.deviceExt.extResources);
             device.deviceExt.lastDeviceData = JSON.parse(device.deviceExt.lastDeviceData);
-
-            await this.extendObject(id, {
-              type: "device",
-              common: {
-                name: name,
-              },
-              native: {},
-            });
-            await this.extendObject(id + ".remote", {
-              type: "channel",
-              common: {
-                name: "Remote Controls",
-              },
-              native: {},
-            });
-            await this.extendObject(id + ".status", {
-              type: "channel",
-              common: {
-                name: "Status",
-              },
-              native: {},
-            });
-
-            const remoteArray = [
-              { command: "Refresh", name: "True = Refresh" },
-              { command: "turn", type: "number", role: "switch", name: "0 = Off, 1 = On", def: 0 },
-              { command: "brightness", type: "number", role: "level.brightness", name: "Brightness", def: 0 },
-              { command: "r", type: "number", role: "level", name: "Color red", def: 0 },
-              { command: "g", type: "number", role: "level", name: "Color green", def: 0 },
-              { command: "b", type: "number", role: "level", name: "Color blue", def: 0 },
-              { command: "colorwc", type: "number", role: "level", name: "Color Temp", def: 0 },
-              {
-                command: "ptReal",
-                type: "string",
-                role: "text",
-                name: "Send Custom OnOff 3301000000000000000000000000000000000032",
-                def: "3301010000000000000000000000000000000033",
-              },
-              {
-                command: "multiSync",
-                type: "string",
-                role: "text",
-                name: "Send Custom Level see Readme",
-                def: "3a0501020000000000000000000000000000003c",
-              },
-            ];
-            remoteArray.forEach((remote) => {
-              this.extendObject(id + ".remote." + remote.command, {
-                type: "state",
-                common: {
-                  name: remote.name || "",
-                  type: remote.type || "boolean",
-                  role: remote.role || "button",
-                  def: remote.def != null ? remote.def : false,
-                  write: true,
-                  read: true,
-                },
-                native: {},
-              });
-            });
-            await this.json2iob.parse(id, device, { forceIndex: true, channelName: name });
+            await this.registerDevice(device);
             //receive snapshots
             await this.requestClient({
               method: "get",
@@ -1147,8 +1170,12 @@ class GoveeApp extends utils.Adapter {
           colorTemInKelvin: "colorwc",
         };
         if (resultDict[stateName]) {
-          const value = state.val;
-          await this.setStateAsync(deviceId + ".remote." + resultDict[stateName], value, true);
+          const remoteId = `${deviceId}.remote.${resultDict[stateName]}`;
+          // MQTT/status can arrive before getDeviceList created remote.* (new lamp while running)
+          if (!(await this.getObjectAsync(remoteId))) {
+            return;
+          }
+          await this.setStateAsync(remoteId, state.val, true);
         }
       }
     }
