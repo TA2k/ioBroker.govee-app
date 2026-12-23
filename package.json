@@ -23,8 +23,13 @@
     "aws-iot-device-sdk": "^2.2.16",
     "axios": "^1.20.0",
     "json2iob": "^2.6.26",
-    "node-forge": "^1.4.0",
+    "node-forge": "^1.4.4",
     "qs": "^6.16.0"
+  },
+  "overrides": {
+    "node-forge": "$node-forge",
+    "follow-redirects": "1.16.2",
+    "ws": "7.5.14"
   },
   "devDependencies": {
     "@alcalzone/release-script": "^3.8.0",
